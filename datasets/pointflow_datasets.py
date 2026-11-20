@@ -102,7 +102,11 @@ class ShapeNet15kPointClouds(Dataset):
                  all_points_mean=None,
                  all_points_std=None,
                  input_dim=3, 
-                 clip_forge_enable=0, clip_model=None
+                 clip_forge_enable=0, clip_model=None,
+                 reflection_augment=False,
+                 half_shape=False,
+                 symmetry_axis=0,
+                 **kwargs
                  ):
         self.clip_forge_enable = clip_forge_enable 
         if clip_forge_enable:
@@ -138,6 +142,9 @@ class ShapeNet15kPointClouds(Dataset):
         self.root_dir = root_dir
         self.split = split
         self.in_tr_sample_size = tr_sample_size
+        self.reflection_augment = reflection_augment
+        self.half_shape = half_shape
+        self.symmetry_axis = symmetry_axis
         self.in_te_sample_size = te_sample_size
         self.subdirs = subdirs
         self.scale = scale
@@ -315,16 +322,38 @@ class ShapeNet15kPointClouds(Dataset):
 
     def __getitem__(self, idx):
         output = {}
-        tr_out = self.train_points[idx]
-        if self.random_subsample and self.sample_with_replacement:
-            tr_idxs = np.random.choice(tr_out.shape[0], self.tr_sample_size)
-        elif self.random_subsample and not self.sample_with_replacement:
-            tr_idxs = np.random.permutation(
-                np.arange(tr_out.shape[0]))[:self.tr_sample_size]
-        else:
-            tr_idxs = np.arange(self.tr_sample_size)
-        tr_out = torch.from_numpy(tr_out[tr_idxs, :]).float()
         m, s = self.get_pc_stats(idx)
+        m_flat = np.asarray(m, dtype=np.float32).reshape(-1)
+        s_flat = np.asarray(s, dtype=np.float32).reshape(-1)
+        m_axis = float(m_flat[self.symmetry_axis]) if m_flat.size > self.symmetry_axis else float(m_flat[0])
+        s_axis = float(s_flat[self.symmetry_axis]) if s_flat.size > self.symmetry_axis else float(s_flat[0])
+        zero_norm = -m_axis / max(abs(s_axis), 1e-8)
+
+        tr_out = self.train_points[idx]
+        if self.half_shape:
+            # S-LION (Caytuiro & Sipiran, C&G 2026, Sec. 7.1): fold negative half onto positive
+            # half across exact raw symmetry plane x_axis=0 (A' U B), preserving point budget.
+            tr_out = tr_out.copy()
+            tr_out[:, self.symmetry_axis] = zero_norm + np.abs(tr_out[:, self.symmetry_axis] - zero_norm)
+
+        if self.random_subsample and self.sample_with_replacement:
+            tr_idxs = np.random.choice(tr_out.shape[0], self.tr_sample_size, replace=True)
+        elif self.random_subsample and not self.sample_with_replacement:
+            if tr_out.shape[0] < self.tr_sample_size:
+                tr_idxs = np.random.choice(tr_out.shape[0], self.tr_sample_size, replace=True)
+            else:
+                tr_idxs = np.random.permutation(
+                    np.arange(tr_out.shape[0]))[:self.tr_sample_size]
+        else:
+            if tr_out.shape[0] < self.tr_sample_size:
+                tr_idxs = np.tile(np.arange(tr_out.shape[0]), int(np.ceil(self.tr_sample_size / tr_out.shape[0])))[:self.tr_sample_size]
+            else:
+                tr_idxs = np.arange(self.tr_sample_size)
+        tr_out = torch.from_numpy(tr_out[tr_idxs, :]).float()
+
+        if self.reflection_augment and self.split == 'train':
+            if np.random.rand() < 0.5:
+                tr_out[:, self.symmetry_axis] = (2.0 * zero_norm) - tr_out[:, self.symmetry_axis]
 
         cate_idx = self.cate_idx_lst[idx]
         sid, mid = self.all_cate_mids[idx]
@@ -383,7 +412,11 @@ def get_datasets(cfg, args):
                 f' normalize_per_shape={cfg.normalize_per_shape}'
                 f' recenter_per_shape={cfg.recenter_per_shape}'
                 )
-    kwargs = {}
+    kwargs = {
+        'reflection_augment': getattr(cfg, 'reflection_augment', False),
+        'half_shape': getattr(cfg, 'half_shape', False),
+        'symmetry_axis': getattr(cfg, 'symmetry_axis', 0),
+    }
     tr_dataset = ShapeNet15kPointClouds(
         categories=cfg.cates,
         split='train',
@@ -418,6 +451,7 @@ def get_datasets(cfg, args):
         all_points_std=tr_dataset.all_points_std,
         clip_forge_enable=cfg.clip_forge_enable,
         clip_model=cfg.clip_model,
+        **kwargs
     )
     return tr_dataset, te_dataset
 

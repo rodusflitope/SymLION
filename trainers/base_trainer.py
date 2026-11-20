@@ -5,6 +5,7 @@
 # and any modifications thereto.  Any use, reproduction, disclosure or
 # distribution of this software and related documentation without an express
 # license agreement from NVIDIA CORPORATION & AFFILIATES is strictly prohibited.
+import json
 import os
 import time
 from abc import ABC, abstractmethod
@@ -26,6 +27,25 @@ from utils.data_helper import normalize_point_clouds
 from utils.eval_helper import compute_NLL_metric
 from utils.utils import AvgrageMeter
 import clip
+
+def _batched_fps(points: torch.Tensor, n_samples: int) -> torch.Tensor:
+    """Batched Farthest Point Sampling on [B, N, 3] -> [B, n_samples, 3]."""
+    B, N, C = points.shape
+    if n_samples >= N:
+        return points
+    device = points.device
+    centroids = torch.zeros((B, n_samples), dtype=torch.long, device=device)
+    distances = torch.full((B, N), float("inf"), device=device, dtype=points.dtype)
+    farthest = torch.zeros((B,), dtype=torch.long, device=device)
+    batch_idx = torch.arange(B, dtype=torch.long, device=device)
+    for i in range(n_samples):
+        centroids[:, i] = farthest
+        centroid = points[batch_idx, farthest, :].unsqueeze(1)  # [B, 1, 3]
+        dist = ((points - centroid) ** 2).sum(dim=-1)           # [B, N]
+        distances = torch.minimum(distances, dist)
+        farthest = torch.argmax(distances, dim=-1)
+    return torch.gather(points, 1, centroids.unsqueeze(-1).expand(-1, -1, C))
+
 
 class BaseTrainer(ABC):
     def __init__(self, cfg, args):
@@ -152,6 +172,13 @@ class BaseTrainer(ABC):
         logger.info('start build_data')
         cfg, args = self.cfg, self.args
         self.args.eval_trainnll = cfg.eval_trainnll
+        if hasattr(cfg, 'symmetry'):
+            if getattr(cfg.symmetry, 'reflection_augment', False):
+                cfg.data.reflection_augment = True
+            if getattr(cfg.symmetry, 'half_shape', False):
+                cfg.data.half_shape = True
+            if hasattr(cfg.symmetry, 'axis'):
+                cfg.data.symmetry_axis = cfg.symmetry.axis
         data_lib = importlib.import_module(cfg.data.type)
         loaders = data_lib.get_data_loaders(cfg.data, args)
         train_loader = loaders['train_loader']
@@ -455,6 +482,33 @@ class BaseTrainer(ABC):
             index_start = 0
             logger.info('Rank={}, num_gen_iter: {}; num_ref={}, batch_size_test={}',
                         self.args.global_rank, num_gen_iter, num_ref, batch_size_test)
+            # Determine S-LION mirroring and exact symmetry plane in normalized coords
+            is_slion = (
+                (hasattr(self.cfg, 'symmetry') and bool(getattr(self.cfg.symmetry, 's_lion_mirror', False)))
+                or (hasattr(self.cfg, 'data') and bool(getattr(self.cfg.data, 'half_shape', False)))
+            )
+            sym_axis = (
+                int(getattr(self.cfg.symmetry, 'axis', 0))
+                if hasattr(self.cfg, 'symmetry')
+                else int(getattr(self.cfg.data, 'symmetry_axis', 0))
+            )
+            zero_norm = 0.0
+            if is_slion and getattr(self.cfg.data, 'normalize_global', False) and hasattr(test_loader, 'dataset'):
+                ds_obj = test_loader.dataset
+                if hasattr(ds_obj, 'all_points_mean') and hasattr(ds_obj, 'all_points_std'):
+                    m_flat = np.asarray(ds_obj.all_points_mean, dtype=np.float32).reshape(-1)
+                    s_flat = np.asarray(ds_obj.all_points_std, dtype=np.float32).reshape(-1)
+                    if m_flat.size >= input_dim and s_flat.size >= 1:
+                        m_ax = float(m_flat[sym_axis])
+                        s_ax = float(s_flat[sym_axis]) if s_flat.size > sym_axis else float(s_flat[0])
+                        zero_norm = -m_ax / max(abs(s_ax), 1e-8)
+                logger.info('[S-LION] Mirror enabled: axis={}, zero_norm={:.6f}', sym_axis, zero_norm)
+
+            if device.type == 'cuda':
+                torch.cuda.synchronize(device)
+                torch.cuda.reset_peak_memory_stats(device)
+            t_infer_start = time.perf_counter()
+
             seed = self.cfg.trainer.seed
             for i in range(0, num_gen_iter):
                 torch.manual_seed(seed + i)
@@ -473,10 +527,50 @@ class BaseTrainer(ABC):
                                 ddim_step=ddim_step).permute(0, 2, 1).contiguous()  # B,3,N->B,N,3
                 assert(
                     x.shape[-1] == input_dim), f'expect x: B,N,{input_dim}; get {x.shape}'
+
+                # S-LION reflection + FPS (Caytuiro & Sipiran, C&G 2026, Alg. 1):
+                if is_slion:
+                    x_ref = x.clone()
+                    x_ref[..., sym_axis] = (2.0 * zero_norm) - x_ref[..., sym_axis]
+                    x = torch.cat([x, x_ref], dim=1)  # B, 2*N, 3
+                    target_pts = max(2048, int(getattr(self.cfg.data, 'te_max_sample_points', 2048)))
+                    if x.shape[1] > target_pts:
+                        x = _batched_fps(x, target_pts)
+
                 index_start = index_start + batch_size_test
                 gen_pcs.append(x.detach().cpu())
 
+            if device.type == 'cuda':
+                torch.cuda.synchronize(device)
+            infer_elapsed_s = time.perf_counter() - t_infer_start
             gen_pcs = torch.cat(gen_pcs, dim=0)
+            n_gen_total = int(gen_pcs.shape[0])
+            peak_alloc_mb = (
+                float(torch.cuda.max_memory_allocated(device) / (1024 ** 2))
+                if device.type == 'cuda'
+                else None
+            )
+            peak_res_mb = (
+                float(torch.cuda.max_memory_reserved(device) / (1024 ** 2))
+                if device.type == 'cuda'
+                else None
+            )
+            eff_info = {
+                'n_shapes': n_gen_total,
+                'num_points_out': int(gen_pcs.shape[1]),
+                'batch_size_test': int(batch_size_test),
+                'is_slion': bool(is_slion),
+                'total_time_s': float(infer_elapsed_s),
+                'ms_per_shape': float(infer_elapsed_s * 1000.0 / max(1, n_gen_total)),
+                'shapes_per_sec': float(n_gen_total / max(infer_elapsed_s, 1e-9)),
+                'peak_vram_allocated_mb': peak_alloc_mb,
+                'peak_vram_reserved_mb': peak_res_mb,
+            }
+            logger.info('[Efficiency] Inference: {}', eff_info)
+            if self.args.global_rank == 0:
+                eff_path = os.path.splitext(output_name)[0] + '_efficiency.json'
+                with open(eff_path, 'w', encoding='utf-8') as f_eff:
+                    json.dump(eff_info, f_eff, indent=2)
         if self.args.distributed:
             gen_pcs = gen_pcs.to(torch.device(self.device_str))
             logger.info('before gather: {}, rank={}',

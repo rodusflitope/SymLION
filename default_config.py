@@ -87,6 +87,9 @@ cfg.symmetry.soft.recon_weight = 0.0
 cfg.symmetry.soft.latent_weight = 0.0
 cfg.symmetry.soft.recon_loss_type = ''
 cfg.symmetry.soft.latent_loss_reduction = 'mean'
+cfg.symmetry.reflection_augment = False
+cfg.symmetry.half_shape = False
+cfg.symmetry.s_lion_mirror = False
 
 # shapelatent:
 cfg.has_shapelatent = 1 
@@ -296,6 +299,9 @@ cfg.data.sample_with_replacement = 1
 cfg.data.random_subsample = 1
 # the data dim, used in dataset worker, if -1, it will be the same as ddpm.input_dim
 cfg.data.input_dim = -1
+cfg.data.reflection_augment = False
+cfg.data.half_shape = False
+cfg.data.symmetry_axis = 0
 cfg.data.is_encode_whole_dataset_trainer = 0
 cfg.register_deprecated_key('data.augment')
 cfg.register_deprecated_key('data.aug_translate')

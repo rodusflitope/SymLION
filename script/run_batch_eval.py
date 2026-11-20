@@ -8,7 +8,7 @@ import sys
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Run evaluation (sample generation) and metric computation for experiments in batch."
+        description="Run evaluation (sample generation), metric computation, and Sym-CD/NSCD for experiments in batch."
     )
     parser.add_argument(
         "--exp_root",
@@ -63,6 +63,23 @@ def parse_args():
         "--skip_eval",
         action="store_true",
         help="Skip eval generation step if sample files already exist",
+    )
+    parser.add_argument(
+        "--skip_symmetry",
+        action="store_true",
+        help="Skip Sym-CD / NSCD computation step",
+    )
+    parser.add_argument(
+        "--sym_axis",
+        type=int,
+        default=0,
+        help="Reflection axis for Sym-CD / NSCD (default: 0 = X)",
+    )
+    parser.add_argument(
+        "--symmetry_output",
+        type=str,
+        default="results/symmetry_nscd_out.csv",
+        help="Output TSV/CSV path for Sym-CD / NSCD results",
     )
     return parser.parse_args()
 
@@ -189,9 +206,13 @@ def main():
                 samples_found = glob.glob(os.path.join(eval_dir, "samples_*.pt"))
 
             if not samples_found:
-                print(f"Could not find generated samples in {eval_dir}")
-                continue
-            sample_file = samples_found[0]
+                if args.dry_run:
+                    sample_file = os.path.join(eval_dir, f"samples_{step}.pt")
+                else:
+                    print(f"Could not find generated samples in {eval_dir}")
+                    continue
+            else:
+                sample_file = samples_found[0]
 
         metrics_cmd = [
             sys.executable,
@@ -221,6 +242,31 @@ def main():
                 print(f"Error running compute_metrics.py for {sample_file}")
             else:
                 print(f"Successfully completed evaluation & metrics for {exp_folder}")
+
+        if not args.skip_symmetry:
+            sym_cmd = [
+                sys.executable,
+                "script/compute_symmetry.py",
+                "--samples",
+                sample_file,
+                "--ref",
+                ref_file,
+                "--axis",
+                str(args.sym_axis),
+                "--device",
+                args.device,
+                "--dataset",
+                dataset,
+                "--hash",
+                hash_label,
+                "--output",
+                args.symmetry_output,
+            ]
+            print(f"\n[>] Step 3: Computing Sym-CD & NSCD with command:\n    {' '.join(sym_cmd)}")
+            if not args.dry_run:
+                res = subprocess.run(sym_cmd)
+                if res.returncode != 0:
+                    print(f"Error running compute_symmetry.py for {sample_file}")
 
 
 if __name__ == "__main__":
